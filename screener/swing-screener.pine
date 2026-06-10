@@ -1,0 +1,195 @@
+//@version=6
+// =============================================================================
+//  TPS SWING-SCREENER — Watchlist-Scanner für die Trend-Pullback-Swing-Strategie
+// =============================================================================
+//  Zweck     : Scannt bis zu 30 Symbole auf TPS-Setups (armiert / Signal) und
+//              deckt die gesamte Watchlist mit EINEM einzigen Alert ab.
+//  Nutzung   : Auf einen Tageschart legen (Empfehlung: ein US-Symbol wie SPY,
+//              dessen Handelsschluss NACH den EU-Börsen liegt — dann sind beim
+//              Alert alle Tagesbars der Watchlist bestätigt).
+//              Alert anlegen: Bedingung „alert() function calls only".
+//  Hinweis   : Die Setup-Logik ist eine gespiegelte Kopie der Strategie
+//              (strategies/trend-pullback-swing.pine). Pine kennt keine
+//              Cross-File-Imports — Änderungen dort hier ebenfalls nachziehen!
+//  Doku      : docs/strategie-handbuch.md
+// =============================================================================
+indicator("TPS Swing-Screener", shorttitle = "TPS-Scan", overlay = true, dynamic_requests = true)
+
+// =============================================================================
+//  INPUTS — Logik-Parameter müssen mit der Strategie übereinstimmen!
+// =============================================================================
+const string GL = "Setup-Logik (identisch zur Strategie halten!)"
+const string GW1 = "Watchlist 1–10"
+const string GW2 = "Watchlist 11–20"
+const string GW3 = "Watchlist 21–30"
+const string GA = "Anzeige"
+
+scanTf      = input.timeframe("D", "Timeframe des Scans", group = GL)
+emaFastLen  = input.int(50,      "EMA schnell",                group = GL, minval = 5)
+emaSlowLen  = input.int(200,     "EMA langsam (Regime)",       group = GL, minval = 20)
+useAdx      = input.bool(true,   "ADX-Filter aktiv",           group = GL)
+adxLen      = input.int(14,      "ADX-Länge",                  group = GL, minval = 5)
+adxMin      = input.float(15.0,  "ADX-Minimum",                group = GL, minval = 0, step = 0.5)
+rsiLen      = input.int(5,       "RSI-Länge",                  group = GL, minval = 2)
+rsiArmLong  = input.float(35.0,  "RSI-Armierung Long (unter)", group = GL, minval = 5,  maxval = 50, step = 1)
+rsiArmShort = input.float(70.0,  "RSI-Armierung Short (über)", group = GL, minval = 50, maxval = 95, step = 1)
+armWindow   = input.int(5,       "Armierungs-Fenster (Bars)",  group = GL, minval = 1, maxval = 20)
+
+sym01 = input.symbol("NASDAQ:AAPL",  "Symbol 1",  group = GW1)
+sym02 = input.symbol("NASDAQ:MSFT",  "Symbol 2",  group = GW1)
+sym03 = input.symbol("NASDAQ:NVDA",  "Symbol 3",  group = GW1)
+sym04 = input.symbol("NASDAQ:AMZN",  "Symbol 4",  group = GW1)
+sym05 = input.symbol("NASDAQ:GOOGL", "Symbol 5",  group = GW1)
+sym06 = input.symbol("NASDAQ:META",  "Symbol 6",  group = GW1)
+sym07 = input.symbol("NASDAQ:TSLA",  "Symbol 7",  group = GW1)
+sym08 = input.symbol("NASDAQ:AVGO",  "Symbol 8",  group = GW1)
+sym09 = input.symbol("NASDAQ:AMD",   "Symbol 9",  group = GW1)
+sym10 = input.symbol("NASDAQ:NFLX",  "Symbol 10", group = GW1)
+sym11 = input.symbol("NASDAQ:COST",  "Symbol 11", group = GW2)
+sym12 = input.symbol("NYSE:JPM",     "Symbol 12", group = GW2)
+sym13 = input.symbol("NYSE:V",       "Symbol 13", group = GW2)
+sym14 = input.symbol("NYSE:UNH",     "Symbol 14", group = GW2)
+sym15 = input.symbol("NYSE:LLY",     "Symbol 15", group = GW2)
+sym16 = input.symbol("NYSE:HD",      "Symbol 16", group = GW2)
+sym17 = input.symbol("NYSE:CAT",     "Symbol 17", group = GW2)
+sym18 = input.symbol("NYSE:XOM",     "Symbol 18", group = GW2)
+sym19 = input.symbol("XETR:SAP",     "Symbol 19", group = GW2)
+sym20 = input.symbol("XETR:SIE",     "Symbol 20", group = GW2)
+sym21 = input.symbol("XETR:ALV",     "Symbol 21", group = GW3)
+sym22 = input.symbol("XETR:DTE",     "Symbol 22", group = GW3)
+sym23 = input.symbol("XETR:BAS",     "Symbol 23", group = GW3)
+sym24 = input.symbol("XETR:BMW",     "Symbol 24", group = GW3)
+sym25 = input.symbol("XETR:MBG",     "Symbol 25", group = GW3)
+sym26 = input.symbol("XETR:MUV2",    "Symbol 26", group = GW3)
+sym27 = input.symbol("XETR:IFX",     "Symbol 27", group = GW3)
+sym28 = input.symbol("XETR:RHM",     "Symbol 28", group = GW3)
+sym29 = input.symbol("AMEX:SPY",     "Symbol 29", group = GW3)
+sym30 = input.symbol("NASDAQ:QQQ",   "Symbol 30", group = GW3)
+
+showTable   = input.bool(true, "Tabelle anzeigen", group = GA)
+onlyActive  = input.bool(false, "Nur armierte/Signal-Zeilen zeigen", group = GA)
+
+// =============================================================================
+//  SETUP-LOGIK — läuft via request.security im Kontext des jeweiligen Symbols
+// =============================================================================
+f_setup() =>
+    emaF = ta.ema(close, emaFastLen)
+    emaS = ta.ema(close, emaSlowLen)
+    rsiV = ta.rsi(close, rsiLen)
+    [diP, diM, adxV] = ta.dmi(adxLen, adxLen)
+    regUp = close > emaS and emaF > emaS
+    regDn = close < emaS and emaF < emaS
+    adxOk = not useAdx or adxV > adxMin
+    bsOversold   = ta.barssince(rsiV < rsiArmLong)
+    bsOverbought = ta.barssince(rsiV > rsiArmShort)
+    bsRegUpBreak = ta.barssince(not regUp)
+    bsRegDnBreak = ta.barssince(not regDn)
+    armL = regUp and not na(bsOversold)   and bsOversold   <= armWindow and (na(bsRegUpBreak) or bsRegUpBreak > bsOversold)
+    armS = regDn and not na(bsOverbought) and bsOverbought <= armWindow and (na(bsRegDnBreak) or bsRegDnBreak > bsOverbought)
+    sigL = armL and adxOk and close > high[1]
+    sigS = armS and adxOk and close < low[1]
+    int reg = regUp ? 1 : regDn ? -1 : 0
+    [sigL, sigS, armL, armS, rsiV, reg, close]
+
+// Ein request.security-Aufruf je Symbol (Limit: 40 Requests → 30 Slots = Reserve).
+// ignore_invalid_symbol=true: ein Tippfehler/Delisting stoppt nicht den Screener.
+f_scan(string sym) =>
+    bool  sigL = false
+    bool  sigS = false
+    bool  armL = false
+    bool  armS = false
+    float rsiV = na
+    int   reg  = 0
+    float px   = na
+    if sym != ""
+        [a, b, c, d, e, f, g] = request.security(sym, scanTf, f_setup(), ignore_invalid_symbol = true)
+        sigL := a
+        sigS := b
+        armL := c
+        armS := d
+        rsiV := e
+        reg  := nz(f)
+        px   := g
+    [sigL, sigS, armL, armS, rsiV, reg, px]
+
+// Anzeigename ohne Börsen-Präfix ("NASDAQ:AAPL" → "AAPL")
+f_short(string sym) =>
+    parts = str.split(sym, ":")
+    array.size(parts) > 1 ? array.get(parts, 1) : sym
+
+// =============================================================================
+//  SCAN — Requests laufen auf jeder Bar (Anforderung dynamischer Requests)
+// =============================================================================
+var array<string> symbols = array.from(sym01, sym02, sym03, sym04, sym05, sym06, sym07, sym08, sym09, sym10, sym11, sym12, sym13, sym14, sym15, sym16, sym17, sym18, sym19, sym20, sym21, sym22, sym23, sym24, sym25, sym26, sym27, sym28, sym29, sym30)
+
+sigLArr = array.new_bool()
+sigSArr = array.new_bool()
+armLArr = array.new_bool()
+armSArr = array.new_bool()
+rsiArr  = array.new_float()
+regArr  = array.new_int()
+pxArr   = array.new_float()
+
+string longList  = ""
+string shortList = ""
+
+for i = 0 to array.size(symbols) - 1
+    string s = array.get(symbols, i)
+    [sigL, sigS, armL, armS, rsiV, reg, px] = f_scan(s)
+    array.push(sigLArr, sigL)
+    array.push(sigSArr, sigS)
+    array.push(armLArr, armL)
+    array.push(armSArr, armS)
+    array.push(rsiArr,  rsiV)
+    array.push(regArr,  reg)
+    array.push(pxArr,   px)
+    if sigL
+        longList += (longList == "" ? "" : ", ") + f_short(s)
+    if sigS
+        shortList += (shortList == "" ? "" : ", ") + f_short(s)
+
+// =============================================================================
+//  ALERT — ein einziger Sammel-Alert für die gesamte Watchlist
+// =============================================================================
+string alertMsg = ""
+if longList != ""
+    alertMsg += "LONG-Signale: " + longList
+if shortList != ""
+    alertMsg += (alertMsg == "" ? "" : " | ") + "SHORT-Signale: " + shortList
+if alertMsg != ""
+    alert("TPS Screener (" + scanTf + "): " + alertMsg + " — Einstieg jeweils zur nächsten Eröffnung, Details auf dem Symbol-Chart prüfen.", alert.freq_once_per_bar_close)
+
+// =============================================================================
+//  TABELLE
+// =============================================================================
+var table scrTable = table.new(position.middle_right, 5, 31, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 60))
+if showTable and barstate.islast
+    table.clear(scrTable, 0, 0, 4, 30)
+    table.cell(scrTable, 0, 0, "Symbol",  text_color = color.white, text_size = size.small, bgcolor = color.new(color.blue, 40))
+    table.cell(scrTable, 1, 0, "Kurs" + (barstate.isconfirmed ? "" : " (live)"), text_color = color.white, text_size = size.small, bgcolor = color.new(color.blue, 40))
+    table.cell(scrTable, 2, 0, "Regime",  text_color = color.white, text_size = size.small, bgcolor = color.new(color.blue, 40))
+    table.cell(scrTable, 3, 0, "RSI",     text_color = color.white, text_size = size.small, bgcolor = color.new(color.blue, 40))
+    table.cell(scrTable, 4, 0, "Status",  text_color = color.white, text_size = size.small, bgcolor = color.new(color.blue, 40))
+    int row = 1
+    for i = 0 to array.size(symbols) - 1
+        string s = array.get(symbols, i)
+        if s != "" and row <= 30
+            bool  sigL = array.get(sigLArr, i)
+            bool  sigS = array.get(sigSArr, i)
+            bool  armL = array.get(armLArr, i)
+            bool  armS = array.get(armSArr, i)
+            float rsiV = array.get(rsiArr,  i)
+            int   reg  = array.get(regArr,  i)
+            float px   = array.get(pxArr,   i)
+            bool  invalid = na(px)
+            bool  active  = sigL or sigS or armL or armS
+            if not onlyActive or active or invalid
+                string status  = invalid ? "Symbol?" : sigL ? "LONG-Signal" : sigS ? "SHORT-Signal" : armL ? "armiert L" : armS ? "armiert S" : "—"
+                color  stBg    = invalid ? color.new(color.orange, 70) : sigL ? color.new(color.green, 40) : sigS ? color.new(color.red, 40) : armL ? color.new(color.green, 80) : armS ? color.new(color.red, 80) : color.new(color.black, 100)
+                color  regCol  = reg == 1 ? color.lime : reg == -1 ? color.red : color.gray
+                table.cell(scrTable, 0, row, f_short(s),                                  text_color = color.white, text_size = size.small)
+                table.cell(scrTable, 1, row, invalid ? "—" : str.tostring(px, "#.##"),    text_color = color.white, text_size = size.small)
+                table.cell(scrTable, 2, row, reg == 1 ? "▲" : reg == -1 ? "▼" : "·",      text_color = regCol,      text_size = size.small)
+                table.cell(scrTable, 3, row, invalid ? "—" : str.tostring(rsiV, "#.#"),   text_color = color.white, text_size = size.small)
+                table.cell(scrTable, 4, row, status,                                      text_color = color.white, text_size = size.small, bgcolor = stBg)
+                row += 1

@@ -1,0 +1,281 @@
+//@version=6
+// =============================================================================
+//  TREND-PULLBACK SWING (TPS) — Swing-Strategie für Aktien & Aktienindizes
+// =============================================================================
+//  Konzept   : Trendfolge mit Pullback-Einstieg. Long nur im bestätigten
+//              Aufwärtstrend nach kurzem Rücksetzer (RSI), Einstieg bei
+//              Wiederaufnahme der Stärke. Short gespiegelt (abschaltbar).
+//  Timeframe : Tageschart (primär), funktioniert auch auf 4h.
+//  Ausführung: Signal entsteht bei Kerzenschluss, Order füllt zur nächsten
+//              Eröffnung (process_orders_on_close=false) — kein Repainting.
+//  Risiko    : ATR-Initial-Stop, Chandelier-Trailing, automatische
+//              Positionsgröße nach %-Risiko, Cap je Position.
+//  Hinweis   : Die Setup-Logik existiert gespiegelt im Screener
+//              (screener/swing-screener.pine). Änderungen an der Logik dort
+//              ebenfalls nachziehen!
+//  Doku      : docs/strategie-handbuch.md
+// =============================================================================
+//@strategy_alert_message {{strategy.order.alert_message}}
+strategy("Trend-Pullback Swing",
+     shorttitle                   = "TPS",
+     overlay                      = true,
+     initial_capital              = 50000,
+     currency                     = currency.NONE,
+     pyramiding                   = 0,
+     calc_on_order_fills          = false,
+     calc_on_every_tick           = false,
+     process_orders_on_close      = false,
+     commission_type              = strategy.commission.percent,
+     commission_value             = 0.1,
+     slippage                     = 2,
+     fill_orders_on_standard_ohlc = true,
+     margin_long                  = 100,
+     margin_short                 = 100)
+
+// =============================================================================
+//  INPUTS
+// =============================================================================
+const string G1 = "Handelsrichtung"
+const string G2 = "Regime-Filter"
+const string G3 = "Setup & Trigger"
+const string G4 = "Risiko & Positionsgröße"
+const string G5 = "Exits"
+const string G6 = "Earnings-Filter"
+const string G7 = "Anzeige & Alerts"
+
+allowLong    = input.bool(true,   "Long-Trades erlauben",        group = G1)
+allowShort   = input.bool(true,   "Short-Trades erlauben",       group = G1, tooltip = "Shorts nur in bestätigten Abwärtstrends. Für DE/EU-Einzelaktien ggf. deaktivieren (Wertpapierleihe, Broker-Restriktionen) — siehe Handbuch.")
+
+emaFastLen   = input.int(50,      "EMA schnell",                 group = G2, minval = 5)
+emaSlowLen   = input.int(200,     "EMA langsam (Regime)",        group = G2, minval = 20, tooltip = "Regime Long: Kurs > EMA langsam UND EMA schnell > EMA langsam. Short gespiegelt.")
+useAdx       = input.bool(true,   "ADX-Filter aktiv",            group = G2)
+adxLen       = input.int(14,      "ADX-Länge",                   group = G2, minval = 5)
+adxMin       = input.float(15.0,  "ADX-Minimum",                 group = G2, minval = 0, step = 0.5, tooltip = "Mindest-Trendstärke. Höher = weniger, dafür stärker trendende Signale.")
+
+rsiLen       = input.int(5,       "RSI-Länge",                   group = G3, minval = 2)
+rsiArmLong   = input.float(35.0,  "RSI-Armierung Long (unter)",  group = G3, minval = 5,  maxval = 50, step = 1)
+rsiArmShort  = input.float(70.0,  "RSI-Armierung Short (über)",  group = G3, minval = 50, maxval = 95, step = 1)
+armWindow    = input.int(5,       "Armierungs-Fenster (Bars)",   group = G3, minval = 1, maxval = 20, tooltip = "Der Pullback (RSI-Armierung) darf maximal so viele Bars zurückliegen. Das Regime muss seither ununterbrochen intakt sein.")
+
+riskPct      = input.float(1.0,   "Risiko pro Trade (%)",        group = G4, minval = 0.1, maxval = 3.0, step = 0.1, tooltip = "Anteil des Kapitals, der bei Erreichen des Initial-Stops verloren geht (= 1R). Empfehlung: 1–2 %.")
+atrLen       = input.int(14,      "ATR-Länge",                   group = G4, minval = 2)
+atrMult      = input.float(2.5,   "Initial-Stop (ATR-Faktor)",   group = G4, minval = 0.5, step = 0.1)
+maxPosPct    = input.float(20.0,  "Max. Positionsgröße (% Kapital)", group = G4, minval = 1, maxval = 100, step = 1, tooltip = "Deckelt den Positionswert, damit enge Stops nicht zu Klumpenrisiken führen.")
+useClosedEq  = input.bool(false,  "Größe auf realisierter Equity berechnen", group = G4, tooltip = "An: Startkapital + realisierter Gewinn (konservativ, ignoriert offene PnL). Aus: komplette Equity inkl. offener Position.")
+
+chandMult    = input.float(3.0,   "Trailing-Stop (ATR-Faktor, Chandelier)", group = G5, minval = 0.5, step = 0.1, tooltip = "Stop = höchstes Hoch seit Einstieg − Faktor × ATR (Short gespiegelt). Ersetzt den Initial-Stop, sobald günstiger. Ratscht nur in Trade-Richtung.")
+useBreakEven = input.bool(true,   "Break-even ab 1R",            group = G5, tooltip = "Sobald der Kurs 1× Stop-Distanz im Gewinn war, wird der Stop mindestens auf den Einstiegskurs gezogen.")
+usePartTP    = input.bool(true,   "Teilgewinn aktiv",            group = G5)
+partTpR      = input.float(2.0,   "Teilgewinn bei (R)",          group = G5, minval = 0.5, step = 0.5, tooltip = "R = Initial-Stop-Distanz. 2R = doppelte Stop-Distanz im Gewinn.")
+partTpPct    = input.float(50.0,  "Teilgewinn-Anteil (%)",       group = G5, minval = 10, maxval = 90, step = 5, tooltip = "Wirkt erst ab 2 Stück Positionsgröße (ganze Stücke).")
+useTimeStop  = input.bool(false,  "Zeit-Stop aktiv",             group = G5)
+timeStopBars = input.int(40,      "Zeit-Stop nach (Bars)",       group = G5, minval = 5, tooltip = "Zählt Bars, nicht Kalendertage — auf 4h-Charts entsprechend mehr Bars wählen.")
+
+useEarnings  = input.bool(true,   "Earnings-Blackout aktiv",     group = G6, tooltip = "Keine NEUEN Einstiege kurz vor dem nächsten Earnings-Termin. Wirkt nur live (TradingView liefert keine historischen Termine in den Backtest) und nur, wenn Earnings-Daten für das Symbol vorhanden sind (Indizes: nie).")
+earningsDays = input.int(3,       "Tage vor Earnings ohne Einstieg", group = G6, minval = 1, maxval = 15)
+
+showSignals  = input.bool(true,   "Signal-Marker anzeigen",      group = G7)
+showRegime   = input.bool(true,   "Regime-Hintergrund einfärben", group = G7)
+showTable    = input.bool(true,   "Status-Tabelle anzeigen",     group = G7)
+
+// =============================================================================
+//  INDIKATOREN — alle ta.*-Aufrufe unbedingt auf Top-Level (v6: lazy and/or!)
+// =============================================================================
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+rsiVal  = ta.rsi(close, rsiLen)
+atrVal  = ta.atr(atrLen)
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+
+// =============================================================================
+//  REGIME-, SETUP- & SIGNALLOGIK (stateless über ta.barssince)
+// =============================================================================
+regimeLong  = close > emaSlow and emaFast > emaSlow
+regimeShort = close < emaSlow and emaFast < emaSlow
+adxOk       = not useAdx or adxVal > adxMin
+
+barsSinceOversold   = ta.barssince(rsiVal < rsiArmLong)
+barsSinceOverbought = ta.barssince(rsiVal > rsiArmShort)
+barsSinceRegLBreak  = ta.barssince(not regimeLong)
+barsSinceRegSBreak  = ta.barssince(not regimeShort)
+
+// Armiert = Pullback liegt im Fenster UND das Regime hielt seither durchgehend
+armedLong  = regimeLong  and not na(barsSinceOversold)   and barsSinceOversold   <= armWindow and (na(barsSinceRegLBreak) or barsSinceRegLBreak > barsSinceOversold)
+armedShort = regimeShort and not na(barsSinceOverbought) and barsSinceOverbought <= armWindow and (na(barsSinceRegSBreak) or barsSinceRegSBreak > barsSinceOverbought)
+
+// Earnings-Blackout (na-sicher: ohne Earnings-Daten bleibt der Filter inaktiv)
+float msToEarnings = na(earnings.future_time) ? na : earnings.future_time - time
+earningsBlock      = useEarnings and not na(msToEarnings) and msToEarnings >= 0 and msToEarnings <= earningsDays * 86400000
+float daysToEarnings = na(msToEarnings) or msToEarnings < 0 ? na : math.floor(msToEarnings / 86400000.0)
+
+// Nur Einstieg, wenn flat — sonst würde strategy.entry die Position drehen
+isFlat      = strategy.position_size == 0
+longSignal  = allowLong  and armedLong  and adxOk and close > high[1] and isFlat and not earningsBlock
+shortSignal = allowShort and armedShort and adxOk and close < low[1]  and isFlat and not earningsBlock
+
+// =============================================================================
+//  POSITIONSGRÖSSE — Risiko-basiert, gedeckelt, nur ganze Stücke
+// =============================================================================
+sizingEquity = useClosedEq ? strategy.initial_capital + strategy.netprofit : strategy.equity
+stopDist     = atrMult * atrVal
+riskQty      = sizingEquity * (riskPct / 100.0) / stopDist
+capQty       = sizingEquity * (maxPosPct / 100.0) / close
+tradeQty     = math.floor(math.min(riskQty, capQty))
+// qty=na würde still auf default_qty_value (1 Kontrakt) zurückfallen — daher harter Guard
+canTrade     = not na(tradeQty) and tradeQty >= 1 and not na(stopDist) and stopDist > 0
+
+// =============================================================================
+//  POSITIONS-STATUS & STOP-MANAGEMENT
+//  Fill passiert zur Eröffnung NACH dem Signal — Initial-Stop und R-Level
+//  werden deshalb am Fill-Bar auf strategy.position_avg_price verankert.
+// =============================================================================
+var float storedStopDist = na   // Stop-Distanz vom Signal-Bar (fixiert die R-Definition)
+var float stopPrice      = na   // aktiver Stop (Initial → Chandelier-Ratsche → Break-even)
+var float tp1Price       = na   // Teilgewinn-Level
+var float hhSinceEntry   = na   // Hoch-Wasser-Marke (var-Akkumulator, kein dynamisches ta.highest)
+var float llSinceEntry   = na
+var int   plannedQty     = na   // geplante Stückzahl der Entry-Order (für TP1-Fill-Erkennung)
+var bool  tp1Filled      = false
+
+justEnteredLong  = strategy.position_size > 0 and strategy.position_size[1] <= 0
+justEnteredShort = strategy.position_size < 0 and strategy.position_size[1] >= 0
+exitedNow        = strategy.position_size == 0 and strategy.position_size[1] != 0
+
+if exitedNow
+    stopPrice    := na
+    tp1Price     := na
+    hhSinceEntry := na
+    llSinceEntry := na
+    plannedQty   := na
+    tp1Filled    := false
+
+if justEnteredLong
+    hhSinceEntry := high
+    stopPrice    := strategy.position_avg_price - storedStopDist
+    tp1Price     := strategy.position_avg_price + partTpR * storedStopDist
+else if strategy.position_size > 0
+    hhSinceEntry := math.max(nz(hhSinceEntry, high), high)
+    float newStop = math.max(stopPrice, hhSinceEntry - chandMult * atrVal)
+    if useBreakEven and high >= strategy.position_avg_price + storedStopDist
+        newStop := math.max(newStop, strategy.position_avg_price)
+    stopPrice := newStop
+
+if justEnteredShort
+    llSinceEntry := low
+    stopPrice    := strategy.position_avg_price + storedStopDist
+    tp1Price     := strategy.position_avg_price - partTpR * storedStopDist
+else if strategy.position_size < 0
+    llSinceEntry := math.min(nz(llSinceEntry, low), low)
+    float newStop = math.min(stopPrice, llSinceEntry + chandMult * atrVal)
+    if useBreakEven and low <= strategy.position_avg_price - storedStopDist
+        newStop := math.min(newStop, strategy.position_avg_price)
+    stopPrice := newStop
+
+// TP1-Fill erkennen: Position kleiner als geplante Entry-Größe → Teilgewinn wurde genommen
+if strategy.position_size != 0 and not na(plannedQty) and math.abs(strategy.position_size) < plannedQty
+    tp1Filled := true
+
+// =============================================================================
+//  ENTRIES — inkl. sofortiger Schutz-Exits (greifen ab dem Fill, nicht erst
+//  einen Bar später; Werte sind bis zum Fill Schätzungen vom Signal-Bar)
+// =============================================================================
+entryAlertLong  = "TPS {{ticker}} | LONG gefüllt @ {{strategy.order.price}} | Stück: {{strategy.order.contracts}} | Initial-Stop: Fill − " + str.tostring(stopDist, format.mintick)
+entryAlertShort = "TPS {{ticker}} | SHORT gefüllt @ {{strategy.order.price}} | Stück: {{strategy.order.contracts}} | Initial-Stop: Fill + " + str.tostring(stopDist, format.mintick)
+exitAlertText   = "TPS {{ticker}} | {{strategy.order.comment}} @ {{strategy.order.price}} | Stück: {{strategy.order.contracts}}"
+
+if longSignal and canTrade
+    storedStopDist := stopDist
+    plannedQty     := tradeQty
+    tp1Filled      := false
+    stopPrice      := close - stopDist
+    tp1Price       := close + partTpR * stopDist
+    hhSinceEntry   := high
+    strategy.entry("Long", strategy.long, qty = tradeQty, alert_message = entryAlertLong)
+    if usePartTP
+        strategy.exit("TP1", from_entry = "Long", qty_percent = partTpPct, limit = tp1Price, stop = stopPrice, comment = "TP1 Long", alert_message = exitAlertText)
+    strategy.exit("Exit", from_entry = "Long", stop = stopPrice, comment = "Stop/Trail Long", alert_message = exitAlertText)
+
+if shortSignal and canTrade
+    storedStopDist := stopDist
+    plannedQty     := tradeQty
+    tp1Filled      := false
+    stopPrice      := close + stopDist
+    tp1Price       := close - partTpR * stopDist
+    llSinceEntry   := low
+    strategy.entry("Short", strategy.short, qty = tradeQty, alert_message = entryAlertShort)
+    if usePartTP
+        strategy.exit("TP1", from_entry = "Short", qty_percent = partTpPct, limit = tp1Price, stop = stopPrice, comment = "TP1 Short", alert_message = exitAlertText)
+    strategy.exit("Exit", from_entry = "Short", stop = stopPrice, comment = "Stop/Trail Short", alert_message = exitAlertText)
+
+// =============================================================================
+//  EXIT-MANAGEMENT — Brackets jede Bar mit aktuellem Stop neu ausgeben.
+//  Wichtig: Der Stop steht auf BEIDEN Exits (Brackets sind unabhängig).
+//  Der Rest-Exit hat bewusst KEIN qty_percent → schließt 100 % des Verbleibenden.
+// =============================================================================
+if strategy.position_size > 0
+    if usePartTP and not tp1Filled
+        strategy.exit("TP1", from_entry = "Long", qty_percent = partTpPct, limit = tp1Price, stop = stopPrice, comment = "TP1 Long", alert_message = exitAlertText)
+    strategy.exit("Exit", from_entry = "Long", stop = stopPrice, comment = "Stop/Trail Long", alert_message = exitAlertText)
+
+if strategy.position_size < 0
+    if usePartTP and not tp1Filled
+        strategy.exit("TP1", from_entry = "Short", qty_percent = partTpPct, limit = tp1Price, stop = stopPrice, comment = "TP1 Short", alert_message = exitAlertText)
+    strategy.exit("Exit", from_entry = "Short", stop = stopPrice, comment = "Stop/Trail Short", alert_message = exitAlertText)
+
+// Zeit-Stop: Position nach N Bars zur nächsten Eröffnung glattstellen
+int barsInTrade = strategy.opentrades > 0 ? bar_index - strategy.opentrades.entry_bar_index(strategy.opentrades - 1) : 0
+if useTimeStop and strategy.position_size != 0 and barsInTrade >= timeStopBars
+    strategy.close_all(comment = "Zeit-Stop", alert_message = "TPS {{ticker}} | Zeit-Stop: Position wird zur nächsten Eröffnung geschlossen")
+
+// =============================================================================
+//  SIGNAL-ALERTS — feuern bei bestätigtem Kerzenschluss (Abend-Signal),
+//  die Order-Fill-Alerts (alert_message oben) kommen beim Fill am Morgen.
+//  Alert anlegen mit Bedingung „Order fills and alert() function calls".
+// =============================================================================
+if longSignal and canTrade
+    alert("TPS " + syminfo.ticker + " | LONG-Signal: Kauf zur nächsten Eröffnung | geplanter Stop ≈ " + str.tostring(close - stopDist, format.mintick) + (usePartTP ? " | TP1 ≈ " + str.tostring(close + partTpR * stopDist, format.mintick) : "") + " | Stück ≈ " + str.tostring(tradeQty) + " (Risiko " + str.tostring(riskPct, "#.#") + " %)", alert.freq_once_per_bar_close)
+if shortSignal and canTrade
+    alert("TPS " + syminfo.ticker + " | SHORT-Signal: Verkauf zur nächsten Eröffnung | geplanter Stop ≈ " + str.tostring(close + stopDist, format.mintick) + (usePartTP ? " | TP1 ≈ " + str.tostring(close - partTpR * stopDist, format.mintick) : "") + " | Stück ≈ " + str.tostring(tradeQty) + " (Risiko " + str.tostring(riskPct, "#.#") + " %)", alert.freq_once_per_bar_close)
+if (longSignal or shortSignal) and not canTrade
+    alert("TPS " + syminfo.ticker + " | Hinweis: Signal verworfen — Positionsgröße < 1 Stück bei aktuellem Risiko/Kurs.", alert.freq_once_per_bar_close)
+
+// =============================================================================
+//  VISUALISIERUNG
+// =============================================================================
+plot(emaFast, "EMA schnell", color = color.new(color.orange, 0), linewidth = 2)
+plot(emaSlow, "EMA langsam", color = color.new(color.blue, 0),   linewidth = 2)
+
+inPosition = strategy.position_size != 0
+plot(inPosition ? stopPrice : na, "Stop", color = color.new(color.red, 0), style = plot.style_linebr, linewidth = 2)
+plot(inPosition and usePartTP and not tp1Filled ? tp1Price : na, "TP1", color = color.new(color.green, 0), style = plot.style_linebr)
+
+plotshape(showSignals and longSignal,  "Long-Signal",  style = shape.triangleup,   location = location.belowbar, color = color.new(color.green, 0),  size = size.small, text = "L")
+plotshape(showSignals and shortSignal, "Short-Signal", style = shape.triangledown, location = location.abovebar, color = color.new(color.red, 0),    size = size.small, text = "S")
+plotshape(showSignals and armedLong  and isFlat and not longSignal,  "Armiert Long",  style = shape.circle, location = location.belowbar, color = color.new(color.green, 60), size = size.tiny)
+plotshape(showSignals and armedShort and isFlat and not shortSignal, "Armiert Short", style = shape.circle, location = location.abovebar, color = color.new(color.red, 60),   size = size.tiny)
+
+bgcolor(showRegime ? (regimeLong ? color.new(color.teal, 92) : regimeShort ? color.new(color.maroon, 92) : na) : na, title = "Regime")
+
+// Status-Tabelle
+var table statusTable = table.new(position.top_right, 2, 9, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 60))
+if showTable and barstate.islast
+    posText  = strategy.position_size > 0 ? "Long " + str.tostring(math.abs(strategy.position_size), "#") + " Stk." : strategy.position_size < 0 ? "Short " + str.tostring(math.abs(strategy.position_size), "#") + " Stk." : "Flat"
+    earnText = not useEarnings ? "Filter aus" : na(daysToEarnings) ? "keine Daten" : "in " + str.tostring(daysToEarnings, "#") + " Tagen" + (earningsBlock ? " — BLOCK" : "")
+    table.cell(statusTable, 0, 0, "TPS",                 text_color = color.white, text_size = size.small, bgcolor = color.new(color.blue, 40))
+    table.cell(statusTable, 1, 0, syminfo.ticker,        text_color = color.white, text_size = size.small, bgcolor = color.new(color.blue, 40))
+    table.cell(statusTable, 0, 1, "Regime",              text_color = color.silver, text_size = size.small)
+    table.cell(statusTable, 1, 1, regimeLong ? "Aufwärts" : regimeShort ? "Abwärts" : "Neutral", text_color = regimeLong ? color.lime : regimeShort ? color.red : color.gray, text_size = size.small)
+    table.cell(statusTable, 0, 2, "RSI(" + str.tostring(rsiLen) + ")", text_color = color.silver, text_size = size.small)
+    table.cell(statusTable, 1, 2, str.tostring(rsiVal, "#.#"), text_color = color.white, text_size = size.small)
+    table.cell(statusTable, 0, 3, "ADX",                 text_color = color.silver, text_size = size.small)
+    table.cell(statusTable, 1, 3, useAdx ? str.tostring(adxVal, "#.#") : "aus", text_color = color.white, text_size = size.small)
+    table.cell(statusTable, 0, 4, "Armiert",             text_color = color.silver, text_size = size.small)
+    table.cell(statusTable, 1, 4, armedLong ? "Long" : armedShort ? "Short" : "—", text_color = armedLong ? color.lime : armedShort ? color.red : color.gray, text_size = size.small)
+    table.cell(statusTable, 0, 5, "Position",            text_color = color.silver, text_size = size.small)
+    table.cell(statusTable, 1, 5, posText,               text_color = color.white, text_size = size.small)
+    table.cell(statusTable, 0, 6, "Stop / TP1",          text_color = color.silver, text_size = size.small)
+    table.cell(statusTable, 1, 6, inPosition ? str.tostring(stopPrice, format.mintick) + " / " + (usePartTP and not tp1Filled ? str.tostring(tp1Price, format.mintick) : "—") : "—", text_color = color.white, text_size = size.small)
+    table.cell(statusTable, 0, 7, "Nächste Größe",       text_color = color.silver, text_size = size.small)
+    table.cell(statusTable, 1, 7, canTrade ? str.tostring(tradeQty, "#") + " Stk." : "< 1 Stk.", text_color = canTrade ? color.white : color.orange, text_size = size.small)
+    table.cell(statusTable, 0, 8, "Earnings",            text_color = color.silver, text_size = size.small)
+    table.cell(statusTable, 1, 8, earnText,              text_color = earningsBlock ? color.orange : color.white, text_size = size.small)
