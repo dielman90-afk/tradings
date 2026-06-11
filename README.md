@@ -17,6 +17,29 @@ optionalen Teilgewinn.
 | `screener/swing-screener.pine` | Watchlist-Scanner: 30 Symbole, ein Sammel-Alert |
 | `docs/strategie-handbuch.md` | Regeln, Parameter, Einrichtung, Backtest-Methodik, Grenzen |
 | `docs/backtest-protokoll.md` | Template zur systematischen Ergebnis-Erfassung |
+| `backtest/` | Python-Backtesting-Engine (repliziert die Pine-Logik 1:1) |
+| `tests/` | pytest-Suite: Indikator-Parität + Engine-Semantik + Pipeline |
+| `data/`, `results/` | Kurs-Cache und generierte Backtest-Reports |
+
+## Backtesting-Engine (autonomes Testen & Verbessern)
+
+Die Engine bildet die TradingView-Semantik exakt nach (Signal bei Kerzenschluss →
+Fill zur nächsten Eröffnung, Broker-Emulator-Intrabar-Pfad, Wilder-Indikatoren,
+Teilgewinn-Brackets, Einweg-Trailing — Details in `backtest/engine.py`).
+
+```bash
+pip install -r requirements.txt
+python -m pytest tests/          # 26 Tests: Parität & Semantik
+python -m backtest fetch         # Kursdaten laden (Cache: data/)
+python -m backtest baseline      # v1-Backtest → results/baseline.md
+python -m backtest full          # fetch + baseline + Filter-Experimente → results/
+```
+
+**Voraussetzung Datenzugriff:** In der Netzwerk-Policy der Claude-Code-Umgebung
+müssen `stooq.com`, `query1.finance.yahoo.com` und `query2.finance.yahoo.com`
+freigeschaltet sein. Alternativ: TradingView-Chartdaten als CSV nach
+`data/tradingview/<KEY>.csv` exportieren (z. B. `AAPL.csv`) — diese haben Vorrang
+und sind der Gold-Standard für den 1:1-Abgleich mit dem Strategy Tester.
 
 ## Quick-Start
 
