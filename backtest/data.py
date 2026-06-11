@@ -68,6 +68,17 @@ class DataUnavailable(RuntimeError):
     pass
 
 
+def _assert_daily(df: pd.DataFrame, origin: str) -> pd.DataFrame:
+    """Wehrt Wochen-/Monats-Bars ab, die als Tagesdaten durchrutschen würden."""
+    if len(df) >= 30:
+        median_gap = df.index.to_series().diff().median()
+        if median_gap > pd.Timedelta(days=4):
+            raise DataUnavailable(
+                f"{origin}: Bar-Abstand {median_gap} — keine Tagesdaten"
+            )
+    return df
+
+
 def _normalize(df: pd.DataFrame) -> pd.DataFrame:
     df = df.rename(columns={c: c.lower() for c in df.columns})
     df["date"] = pd.to_datetime(df["date"])
@@ -91,16 +102,26 @@ def fetch_stooq(ticker: str, session: requests.Session) -> pd.DataFrame:
 
 
 def fetch_yahoo(ticker: str, session: requests.Session) -> pd.DataFrame:
+    # period1/period2 statt range=max: Yahoo stuft bei range=max die
+    # Granularität herab (liefert 3-Monats-Bars trotz interval=1d).
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
     r = session.get(
         url,
-        params={"range": "max", "interval": "1d", "events": "history"},
+        params={
+            "period1": 0,
+            "period2": int(time.time()),
+            "interval": "1d",
+            "events": "history",
+        },
         timeout=30,
         headers={"User-Agent": USER_AGENT},
     )
     r.raise_for_status()
     js = r.json()
     result = js["chart"]["result"][0]
+    granularity = result.get("meta", {}).get("dataGranularity")
+    if granularity != "1d":
+        raise DataUnavailable(f"Yahoo lieferte Granularität {granularity!r} statt '1d' für {ticker}")
     quote = result["indicators"]["quote"][0]
     df = pd.DataFrame(
         {
@@ -136,13 +157,13 @@ def load_symbol(key: str, refresh: bool = False, session: Optional[requests.Sess
         return tv
     cache = DATA_DIR / f"{key}.csv"
     if cache.exists() and not refresh:
-        return _normalize(pd.read_csv(cache))
+        return _assert_daily(_normalize(pd.read_csv(cache)), f"Cache {key}")
 
     session = session or requests.Session()
     errors = []
     for name, fn, ticker in (("Stooq", fetch_stooq, info.stooq), ("Yahoo", fetch_yahoo, info.yahoo)):
         try:
-            df = fn(ticker, session)
+            df = _assert_daily(fn(ticker, session), f"{name} {ticker}")
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             df.reset_index().rename(columns={"date": "Date"}).to_csv(cache, index=False)
             return df
